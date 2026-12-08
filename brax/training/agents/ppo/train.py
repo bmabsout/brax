@@ -211,6 +211,12 @@ def train(
     vf_loss_coefficient: float = 0.5,
     bootstrap_on_timeout: bool = False,
     use_distributional_critic: bool = False,
+    caps_lambda_t: float = 0.0,
+    caps_lambda_s: float = 0.0,
+    caps_perturbation_fn: Optional[ppo_losses.CapsPerturbationFn] = None,
+    caps_action_distance_fn: ppo_losses.CapsActionDistanceFn = (
+        ppo_losses.euclidean_caps_distance
+    ),
     desired_kl: float = 0.01,
     learning_rate_schedule: Optional[
         Union[str, ppo_optimizer.LRSchedule]
@@ -296,6 +302,19 @@ def train(
       state.info['time_out'] = 1.0 and done=True for steps where the episode
       ends due to a time_out.
     use_distributional_critic: whether to use a distributional critic
+    caps_lambda_t: weight of the CAPS temporal action smoothness loss
+      (https://arxiv.org/abs/2012.06644). 0 disables it.
+    caps_lambda_s: weight of the CAPS spatial action smoothness loss. 0
+      disables it.
+    caps_perturbation_fn: function mapping (rng, observation) to a perturbed
+      observation with the same structure, used by the CAPS spatial loss, for
+      example ppo_losses.gaussian_caps_perturbation(0.05, keys=['state']).
+      Defaults to Gaussian noise with standard deviation 0.05 for array
+      observations and is required for dict observations, unless
+      caps_lambda_s is 0.
+    caps_action_distance_fn: distance between two batches of deterministic
+      actions, returning one distance per sample, used by both CAPS losses.
+      Defaults to ppo_losses.euclidean_caps_distance, as in the paper.
     desired_kl: Desired KL divergence for adaptive KL divergence learning rate
       schedule.
     learning_rate_schedule: Learning rate schedule for the optimizer.
@@ -428,6 +447,10 @@ def train(
 
   # Discard the batch axes over devices and envs.
   obs_shape = jax.tree_util.tree_map(lambda x: x.shape[2:], env_state.obs)
+  if caps_lambda_s > 0:
+    ppo_losses.resolve_caps_perturbation(
+        caps_perturbation_fn, isinstance(obs_shape, Mapping), caps_lambda_s
+    )
 
   normalize = lambda x, y: x
   if normalize_observations:
@@ -478,6 +501,10 @@ def train(
       vf_coefficient=vf_loss_coefficient,
       clipping_epsilon_value=clipping_epsilon_value,
       use_distributional_critic=use_distributional_critic,
+      caps_lambda_t=caps_lambda_t,
+      caps_lambda_s=caps_lambda_s,
+      caps_perturbation_fn=caps_perturbation_fn,
+      caps_action_distance_fn=caps_action_distance_fn,
   )
 
   loss_and_pgrad_fn = gradients.loss_and_pgrad(

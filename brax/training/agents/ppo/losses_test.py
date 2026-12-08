@@ -15,7 +15,9 @@
 """Tests for PPO losses."""
 
 from absl.testing import absltest
+from brax.training import types
 from brax.training.agents.ppo import losses as ppo_losses
+from brax.training.agents.ppo import networks as ppo_networks
 import jax
 from jax import numpy as jnp
 import numpy as np
@@ -84,6 +86,156 @@ class QuantileHuberLossTest(absltest.TestCase):
     loss = ppo_losses.quantile_huber_loss(quantiles, targets, kappa=1.0)
     # Same as single-step case since inputs are identical
     np.testing.assert_allclose(float(loss), 0.12, atol=1e-6)
+
+
+class CapsLossTest(absltest.TestCase):
+  """Tests for compute_caps_loss."""
+
+  def setUp(self):
+    super().setUp()
+    self.network = ppo_networks.make_ppo_networks(
+        3, 2, policy_hidden_layer_sizes=(8,), value_hidden_layer_sizes=(8,)
+    )
+    self.policy_params = self.network.policy_network.init(jax.random.PRNGKey(0))
+    obs = jax.random.normal(jax.random.PRNGKey(1), (4, 5, 3))
+    next_obs = jax.random.normal(jax.random.PRNGKey(2), (4, 5, 3))
+    discount = jnp.ones((4, 5)).at[:, 2].set(0.0)
+    self.data = types.Transition(
+        observation=obs,
+        action=jnp.zeros((4, 5, 2)),
+        reward=jnp.zeros((4, 5)),
+        discount=discount,
+        next_observation=next_obs,
+    )
+
+  def _mode(self, obs):
+    logits = self.network.policy_network.apply(None, self.policy_params, obs)
+    return self.network.parametric_action_distribution.mode(logits)
+
+  def testTemporalLossSkipsEpisodeEnds(self):
+    temporal, spatial = ppo_losses.compute_caps_loss(
+        self.policy_params,
+        None,
+        self.data,
+        jax.random.PRNGKey(3),
+        self.network,
+        ppo_losses.gaussian_caps_perturbation(0.0),
+    )
+    distance = jnp.linalg.norm(
+        self._mode(self.data.observation)
+        - self._mode(self.data.next_observation),
+        axis=-1,
+    )
+    expected = jnp.mean(jnp.delete(distance, 2, axis=1))
+    np.testing.assert_allclose(temporal, expected, rtol=1e-5)
+    np.testing.assert_allclose(spatial, 0.0, atol=1e-6)
+
+  def testSpatialLossIsPositiveAndDifferentiable(self):
+    def spatial_loss(params):
+      return ppo_losses.compute_caps_loss(
+          params,
+          None,
+          self.data,
+          jax.random.PRNGKey(3),
+          self.network,
+          ppo_losses.gaussian_caps_perturbation(0.1),
+      )[1]
+
+    loss, grads = jax.value_and_grad(spatial_loss)(self.policy_params)
+    self.assertGreater(float(loss), 0.0)
+    grad_norm = sum(
+        jnp.sum(jnp.abs(g)) for g in jax.tree_util.tree_leaves(grads)
+    )
+    self.assertGreater(float(grad_norm), 0.0)
+
+  def testGradientIsFiniteForIdenticalActions(self):
+    data = self.data._replace(next_observation=self.data.observation)
+
+    def caps_loss(params):
+      temporal, spatial = ppo_losses.compute_caps_loss(
+          params,
+          None,
+          data,
+          jax.random.PRNGKey(3),
+          self.network,
+          ppo_losses.gaussian_caps_perturbation(0.0),
+      )
+      return temporal + spatial
+
+    grads = jax.grad(caps_loss)(self.policy_params)
+    for g in jax.tree_util.tree_leaves(grads):
+      self.assertTrue(jnp.all(jnp.isfinite(g)))
+
+  def testCustomPerturbationReplacesGaussianNoise(self):
+    def shift(rng, obs):
+      del rng
+      return obs + 1.0
+
+    _, spatial = ppo_losses.compute_caps_loss(
+        self.policy_params,
+        None,
+        self.data,
+        jax.random.PRNGKey(3),
+        self.network,
+        shift,
+    )
+    expected = jnp.mean(
+        jnp.linalg.norm(
+            self._mode(self.data.observation)
+            - self._mode(self.data.observation + 1.0),
+            axis=-1,
+        )
+    )
+    np.testing.assert_allclose(spatial, expected, rtol=1e-5)
+
+  def testGaussianPerturbationNeedsKeysForDicts(self):
+    obs = {'a': jnp.zeros((4, 2)), 'b': jnp.zeros((4, 1))}
+    rng = jax.random.PRNGKey(0)
+    with self.assertRaisesRegex(ValueError, 'keys'):
+      ppo_losses.gaussian_caps_perturbation(0.1)(rng, obs)
+    with self.assertRaises(KeyError):
+      ppo_losses.gaussian_caps_perturbation(0.1, keys=['c'])(rng, obs)
+    perturbed = ppo_losses.gaussian_caps_perturbation(0.1, keys=['b'])(rng, obs)
+    np.testing.assert_array_equal(perturbed['a'], obs['a'])
+    self.assertFalse(jnp.array_equal(perturbed['b'], obs['b']))
+
+  def testDictObservationsNeedAPerturbation(self):
+    with self.assertRaisesRegex(ValueError, 'caps_perturbation_fn'):
+      ppo_losses.resolve_caps_perturbation(None, True, 0.05)
+    obs = {'a': jnp.ones(3)}
+    identity = ppo_losses.resolve_caps_perturbation(None, True, 0.0)
+    self.assertIs(identity(jax.random.PRNGKey(0), obs), obs)
+
+  def testCustomActionDistance(self):
+    def l1(action, other_action):
+      return jnp.sum(jnp.abs(action - other_action), axis=-1)
+
+    temporal, _ = ppo_losses.compute_caps_loss(
+        self.policy_params,
+        None,
+        self.data,
+        jax.random.PRNGKey(3),
+        self.network,
+        ppo_losses.gaussian_caps_perturbation(0.0),
+        l1,
+    )
+    distance = l1(
+        self._mode(self.data.observation),
+        self._mode(self.data.next_observation),
+    )
+    np.testing.assert_allclose(
+        temporal, jnp.mean(jnp.delete(distance, 2, axis=1)), rtol=1e-5
+    )
+    with self.assertRaisesRegex(ValueError, 'one distance per sample'):
+      ppo_losses.compute_caps_loss(
+          self.policy_params,
+          None,
+          self.data,
+          jax.random.PRNGKey(3),
+          self.network,
+          ppo_losses.gaussian_caps_perturbation(0.0),
+          lambda a, b: a - b,
+      )
 
 
 if __name__ == '__main__':

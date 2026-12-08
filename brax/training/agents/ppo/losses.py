@@ -17,7 +17,7 @@
 See: https://arxiv.org/pdf/1707.06347.pdf
 """
 
-from typing import Any, Tuple
+from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
 
 from brax.training import types
 from brax.training.agents.ppo import networks as ppo_networks
@@ -25,6 +25,107 @@ from brax.training.types import Params
 import flax
 import jax
 import jax.numpy as jnp
+
+# Maps (rng, observation) to a perturbed observation with the same structure.
+CapsPerturbationFn = Callable[
+    [jnp.ndarray, types.Observation], types.Observation
+]
+
+
+# Maps two batches of actions to one distance per sample.
+CapsActionDistanceFn = Callable[[jnp.ndarray, jnp.ndarray], jnp.ndarray]
+
+DEFAULT_CAPS_SIGMA = 0.05
+
+
+def euclidean_caps_distance(
+    action: jnp.ndarray, other_action: jnp.ndarray
+) -> jnp.ndarray:
+  """Returns the Euclidean distance between actions over the last axis.
+
+  This is the default CAPS action distance, as in the paper. Its gradient is
+  zero where the actions are equal. A custom distance built on jnp.linalg.norm
+  has a NaN gradient there instead, which breaks training.
+
+  Args:
+    action: Batch of actions.
+    other_action: Batch of actions to compare with.
+  """
+  squared = jnp.sum(jnp.square(action - other_action), axis=-1)
+  is_zero = squared == 0.0
+  return jnp.where(is_zero, 0.0, jnp.sqrt(jnp.where(is_zero, 1.0, squared)))
+
+
+def gaussian_caps_perturbation(
+    sigma: float, keys: Optional[Sequence[str]] = None
+) -> CapsPerturbationFn:
+  """Returns a CAPS perturbation that adds Gaussian noise to observations.
+
+  Args:
+    sigma: Standard deviation of the noise, in raw (unnormalized) observation
+      units.
+    keys: For dict observations, the keys to perturb. The other keys are left
+      unchanged. Required for dict observations and not allowed for array
+      observations.
+  """
+
+  def perturb(rng: jnp.ndarray, obs: types.Observation) -> types.Observation:
+    if isinstance(obs, Mapping):
+      if keys is None:
+        raise ValueError(
+            'gaussian_caps_perturbation needs the keys to perturb for dict'
+            ' observations.'
+        )
+      missing = sorted(set(keys) - set(obs))
+      if missing:
+        raise KeyError(
+            'gaussian_caps_perturbation keys not found in the observations:'
+            f' {missing}'
+        )
+      rngs = jax.random.split(rng, len(keys))
+      perturbed = dict(obs)
+      for key, key_rng in zip(keys, rngs):
+        perturbed[key] = obs[key] + sigma * jax.random.normal(
+            key_rng, obs[key].shape, obs[key].dtype
+        )
+      return perturbed
+    if keys is not None:
+      raise ValueError(
+          'gaussian_caps_perturbation keys are only supported for dict'
+          ' observations.'
+      )
+    return obs + sigma * jax.random.normal(rng, obs.shape, obs.dtype)
+
+  return perturb
+
+
+def resolve_caps_perturbation(
+    perturbation_fn: Optional[CapsPerturbationFn],
+    observation_is_dict: bool,
+    lambda_s: float,
+) -> CapsPerturbationFn:
+  """Returns the CAPS perturbation to use.
+
+  Without a perturbation function, array observations get Gaussian noise with
+  standard deviation DEFAULT_CAPS_SIGMA. Dict observations have no default,
+  since which keys to perturb and by how much depends on what they represent.
+  No perturbation is needed when the spatial loss is disabled.
+
+  Args:
+    perturbation_fn: User-provided perturbation function, if any.
+    observation_is_dict: Whether the observations are a dict.
+    lambda_s: Weight of the CAPS spatial loss.
+  """
+  if perturbation_fn is not None:
+    return perturbation_fn
+  if lambda_s == 0:
+    return lambda rng, obs: obs
+  if observation_is_dict:
+    raise ValueError(
+        'CAPS needs a caps_perturbation_fn for dict observations, for example'
+        ' gaussian_caps_perturbation(0.05, keys=[...]).'
+    )
+  return gaussian_caps_perturbation(DEFAULT_CAPS_SIGMA)
 
 
 @flax.struct.dataclass
@@ -141,6 +242,64 @@ def quantile_huber_loss(
   return jnp.mean(loss)
 
 
+def compute_caps_loss(
+    policy_params: Any,
+    normalizer_params: Any,
+    data: types.Transition,
+    rng: jnp.ndarray,
+    ppo_network: ppo_networks.PPONetworks,
+    perturbation_fn: CapsPerturbationFn,
+    action_distance_fn: CapsActionDistanceFn = euclidean_caps_distance,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+  """Computes the CAPS temporal and spatial smoothness losses.
+
+  Both losses are mean Euclidean distances between deterministic actions (the
+  mode of the action distribution). The temporal loss compares the actions at
+  each observation and its successor and skips steps where the episode ended,
+  since the auto-reset wrapper then stores the first observation of the next
+  episode as the successor. The spatial loss compares the actions at each
+  observation and at a perturbed copy.
+
+  Args:
+    policy_params: Policy network parameters.
+    normalizer_params: Parameters of the normalizer.
+    data: Transition with any leading batch dimensions.
+    rng: Random key for the observation perturbation.
+    ppo_network: PPO networks.
+    perturbation_fn: Function mapping (rng, observation) to a perturbed
+      observation with the same structure, for example
+      gaussian_caps_perturbation(0.05).
+    action_distance_fn: Distance between two batches of actions, returning one
+      distance per sample. Used by both losses.
+
+  Returns:
+    A tuple (temporal_loss, spatial_loss).
+  """
+  dist = ppo_network.parametric_action_distribution
+  policy_apply = ppo_network.policy_network.apply
+
+  def deterministic_action(obs):
+    return dist.mode(policy_apply(normalizer_params, policy_params, obs))
+
+  perturbed_obs = perturbation_fn(rng, data.observation)
+
+  action = deterministic_action(data.observation)
+  next_action = deterministic_action(data.next_observation)
+  perturbed_action = deterministic_action(perturbed_obs)
+
+  valid = data.discount
+  temporal_distance = action_distance_fn(action, next_action)
+  if temporal_distance.shape != valid.shape:
+    raise ValueError(
+        'The CAPS action distance must return one distance per sample.'
+    )
+  temporal_loss = jnp.sum(temporal_distance * valid) / jnp.maximum(
+      jnp.sum(valid), 1.0
+  )
+  spatial_loss = jnp.mean(action_distance_fn(action, perturbed_action))
+  return temporal_loss, spatial_loss
+
+
 def compute_ppo_loss(
     params: PPONetworkParams,
     normalizer_params: Any,
@@ -156,6 +315,10 @@ def compute_ppo_loss(
     vf_coefficient: float = 0.5,
     clipping_epsilon_value: float | None = None,
     use_distributional_critic: bool = False,
+    caps_lambda_t: float = 0.0,
+    caps_lambda_s: float = 0.0,
+    caps_perturbation_fn: Optional[CapsPerturbationFn] = None,
+    caps_action_distance_fn: CapsActionDistanceFn = euclidean_caps_distance,
 ) -> Tuple[jnp.ndarray, types.Metrics]:
   """Computes PPO loss.
 
@@ -177,7 +340,22 @@ def compute_ppo_loss(
       should be set to 1.0.
     clipping_epsilon_value: Value function loss clipping epsilon
     use_distributional_critic: If True, use quantile Huber loss for value fn.
+    caps_lambda_t: Weight of the CAPS temporal smoothness loss, which penalizes
+      the distance between the deterministic actions at consecutive states. See
+      Mysore et al., "Regularizing Action Policies for Smooth Control with
+      Reinforcement Learning", ICRA 2021 (https://arxiv.org/abs/2012.06644).
+    caps_lambda_s: Weight of the CAPS spatial smoothness loss, which penalizes
+      the distance between the deterministic actions at a state and at a copy
+      perturbed with Gaussian noise.
+    caps_perturbation_fn: Function mapping (rng, observation) to a perturbed
+      observation with the same structure, used by the CAPS spatial loss, for
+      example gaussian_caps_perturbation(0.05, keys=['state']). Defaults to
+      gaussian_caps_perturbation(0.05) for array observations and is required
+      for dict observations, unless caps_lambda_s is 0.
 
+    caps_action_distance_fn: Distance between two batches of deterministic
+      actions, returning one distance per sample, used by both CAPS losses.
+      Defaults to euclidean_caps_distance.
   Returns:
     A tuple (loss, metrics)
   """
@@ -274,6 +452,29 @@ def compute_ppo_loss(
 
   total_loss = policy_loss + v_loss + entropy_loss
 
+  caps_metrics = {}
+  if caps_lambda_t > 0 or caps_lambda_s > 0:
+    caps_temporal_loss, caps_spatial_loss = compute_caps_loss(
+        params.policy,
+        normalizer_params,
+        data,
+        jax.random.fold_in(rng, 1),
+        ppo_network,
+        resolve_caps_perturbation(
+            caps_perturbation_fn,
+            isinstance(data.observation, Mapping),
+            caps_lambda_s,
+        ),
+        caps_action_distance_fn,
+    )
+    total_loss += (
+        caps_lambda_t * caps_temporal_loss + caps_lambda_s * caps_spatial_loss
+    )
+    caps_metrics = {
+        'caps_temporal_loss': caps_temporal_loss,
+        'caps_spatial_loss': caps_spatial_loss,
+    }
+
   new_dist = parametric_action_distribution.create_dist(policy_logits)
   if hasattr(new_dist, 'kl_divergence'):
     old_dist_params = data.extras['policy_extras']['distribution_params']
@@ -301,4 +502,5 @@ def compute_ppo_loss(
       'policy_dist_mean_loc': policy_dist_mean_loc,
       'policy_dist_max_loc': policy_dist_max_loc,
       'policy_dist_min_loc': policy_dist_min_loc,
+      **caps_metrics,
   }

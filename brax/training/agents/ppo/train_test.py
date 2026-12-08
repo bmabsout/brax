@@ -20,6 +20,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from brax import envs
 from brax.training.acme import running_statistics
+from brax.training.agents.ppo import losses as ppo_losses
 from brax.training.agents.ppo import networks as ppo_networks
 from brax.training.agents.ppo import networks_vision as ppo_networks_vision
 from brax.training.agents.ppo import train as ppo
@@ -52,6 +53,51 @@ class PPOTest(parameterized.TestCase):
         num_evals=3,
         reward_scaling=10,
         normalize_advantage=False,
+    )
+    self.assertGreater(metrics['eval/episode_reward'], 135)
+
+  def testCapsRequiresPerturbationForDictObservations(self):
+    """Test that dict observations need an explicit CAPS perturbation."""
+    fast = envs.get_environment('fast', obs_mode='dict_state')
+    with self.assertRaisesRegex(ValueError, 'caps_perturbation_fn'):
+      ppo.train(
+          fast,
+          num_timesteps=128,
+          episode_length=16,
+          num_envs=4,
+          batch_size=4,
+          caps_lambda_s=0.05,
+      )
+
+  @parameterized.parameters('ndarray', 'dict_state')
+  def testTrainWithCaps(self, obs_mode):
+    """Test PPO with CAPS smoothness losses."""
+    fast = envs.get_environment('fast', obs_mode=obs_mode)
+    caps_perturbation_fn = None
+    if obs_mode == 'dict_state':
+      caps_perturbation_fn = ppo_losses.gaussian_caps_perturbation(
+          0.05, keys=['state']
+      )
+    _, _, metrics = ppo.train(
+        fast,
+        num_timesteps=2**15,
+        episode_length=128,
+        num_envs=64,
+        learning_rate=3e-4,
+        entropy_cost=1e-2,
+        discounting=0.95,
+        unroll_length=5,
+        batch_size=64,
+        num_minibatches=8,
+        num_updates_per_batch=4,
+        normalize_observations=True,
+        seed=2,
+        num_evals=3,
+        reward_scaling=10,
+        normalize_advantage=False,
+        caps_lambda_t=0.01,
+        caps_lambda_s=0.05,
+        caps_perturbation_fn=caps_perturbation_fn,
     )
     self.assertGreater(metrics['eval/episode_reward'], 135)
 
